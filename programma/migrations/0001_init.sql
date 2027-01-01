@@ -17,9 +17,11 @@ CREATE TABLE entries (
   minutes     INTEGER NOT NULL DEFAULT 60,    -- διάρκεια στο ημερολόγιο
   remind_at   TEXT NOT NULL DEFAULT '',       -- ΕΕΕΕ-ΜΜ-ΗΗTΩΩ:ΛΛ, ώρα Ελλάδας
   reminded_at TEXT NOT NULL DEFAULT '',       -- το remind_at που έχει ήδη σταλεί
-  gcal_id     TEXT NOT NULL DEFAULT '',       -- κενό όσο δεν υπάρχει στο Google Calendar
+  gcal_id     TEXT NOT NULL DEFAULT '',       -- το συμβάν στο Google Calendar. Μένει και μετά τη διαγραφή, ώστε να αναγνωρίζεται αν επανέλθει.
   gcal_etag   TEXT NOT NULL DEFAULT '',
   synced      INTEGER NOT NULL DEFAULT 0,     -- η τελευταία έκδοση που πέρασε στο Google Calendar
+  tried       INTEGER NOT NULL DEFAULT 0,     -- 1 από τη στιγμή που πάμε να το γράψουμε στο Google, ακόμη κι αν χαθεί η απάντηση
+  allday      INTEGER NOT NULL DEFAULT 0,     -- 1 όταν έγινε ολοήμερο μέσα από το Google Calendar
   created_at  TEXT NOT NULL,
   created_by  TEXT NOT NULL,
   updated_at  TEXT NOT NULL
@@ -27,6 +29,9 @@ CREATE TABLE entries (
 CREATE INDEX entries_date ON entries (date) WHERE deleted = 0;
 CREATE INDEX entries_batch ON entries (batch_id);
 CREATE INDEX entries_remind ON entries (remind_at) WHERE deleted = 0 AND done = 0 AND remind_at <> '';
+-- Ο έλεγχος κάθε λεπτού διαβάζει μόνο ό,τι εκκρεμεί, όχι όλο τον πίνακα (το D1 μετρά γραμμές).
+CREATE INDEX entries_pending ON entries (updated_at) WHERE synced < version;
+CREATE INDEX entries_deleted ON entries (updated_at, id) WHERE deleted = 1;
 CREATE UNIQUE INDEX entries_gcal ON entries (gcal_id) WHERE gcal_id <> '';
 
 -- Κάθε αλλαγή, για πάντα. Τίποτα δεν σβήνεται και τίποτα δεν ξαναγράφεται.
@@ -51,6 +56,9 @@ CREATE TABLE intakes (
   by     TEXT NOT NULL
 );
 
+-- Φωτογραφίες που διαβάζονται τώρα, ώστε το ίδιο αίτημα να μη χρεωθεί δύο φορές.
+CREATE TABLE reading (id TEXT PRIMARY KEY, at TEXT NOT NULL);
+
 -- Ημερήσια όρια για ό,τι κοστίζει.
 CREATE TABLE usage (day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, kind));
 
@@ -62,6 +70,9 @@ CREATE TABLE devices (
   by       TEXT NOT NULL,
   at       TEXT NOT NULL
 );
+
+-- Ποια υπενθύμιση έφτασε σε ποια συσκευή.
+CREATE TABLE pushes (entry_id TEXT NOT NULL, remind_at TEXT NOT NULL, endpoint TEXT NOT NULL, PRIMARY KEY (entry_id, remind_at, endpoint)) WITHOUT ROWID;
 
 -- Ό,τι φτιάχνει μόνο του το site (κλειδιά για τις υπενθυμίσεις).
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);

@@ -4,7 +4,7 @@ import { ask, askClaude, providers, transcribe, type Provider } from './ai';
 import { whoIs } from './auth';
 import { calendarOn, pull, pushPending } from './calendar';
 import { todayInAthens } from './clock';
-import { batchRows, changeEntry, createEntries, fieldsSchema, getEntry, hasIntake, history, intakeText, isId, listDeleted, listEntries, refund, revisionData, spend, undoBatch, used, view } from './db';
+import { batchRows, changeEntry, claim, createEntries, fieldsSchema, getEntry, hasIntake, history, intakeText, isId, listDeleted, listEntries, listOlder, refund, release, revisionData, spend, undoBatch, used, view } from './db';
 import { okEndpoint, publicKey, sendDue } from './push';
 import { Problem, type Env, type Fields, type Origin, type Role, type Row } from './types';
 
@@ -71,7 +71,10 @@ async function api(request: Request, env: Env, ctx: ExecutionContext, role: Role
   }
   if (method === 'GET' && path === '/entries') return reply({ today, entries: (await listEntries(env)).map((r) => view(r, calendarOn(env))) });
 
-  if (method === 'GET' && path === '/deleted') return reply({ entries: (await listDeleted(env)).map((r) => view(r, calendarOn(env))) });
+  if (method === 'GET' && (path === '/deleted' || path === '/older')) {
+    const { rows, next } = await (path === '/deleted' ? listDeleted : listOlder)(env, url.searchParams.get('after'));
+    return reply({ entries: rows.map((r) => view(r, calendarOn(env))), next });
+  }
 
   if (method === 'POST' && path === '/entries') {
     const b = await body(request, z.object({ id: z.string(), origin: z.enum(['text', 'form', 'voice', 'photo']), text: z.string().max(8000).default(''), items: z.array(fieldsSchema).min(1, 'Γράψε κάτι πρώτα.').max(30) }));
@@ -86,18 +89,32 @@ async function api(request: Request, env: Env, ctx: ExecutionContext, role: Role
     const type = request.headers.get('content-type') ?? '';
     if (type !== 'image/jpeg' && type !== 'image/png' && type !== 'image/webp') throw new Problem(415, 'Αυτό δεν είναι φωτογραφία.');
     if (!env.ANTHROPIC_API_KEY) throw new Problem(503, 'Το Claude δεν έχει συνδεθεί ακόμη.');
-    const image = await bytes(request, 5_000_000);
+    const image = await bytes(request, 3_000_000);
+    if (!(await claim(env, batch))) {
+      // Η ίδια φωτογραφία διαβάζεται ήδη (έπεσε το σήμα, κλείδωσε το κινητό): περιμένει εκείνη την απάντηση αντί να πληρώσει δεύτερη.
+      for (let i = 0; i < 12; i++) {
+        await new Promise((ok) => setTimeout(ok, env.PHOTO_WAIT_MS ? Number(env.PHOTO_WAIT_MS) : 2000));
+        const ready = await already(env, batch);
+        if (ready) return reply({ ...ready, unsure: {} });
+      }
+      throw new Problem(409, 'Διαβάζεται ακόμη. Πάτα «Ξανά» σε μισό λεπτό.');
+    }
     const left = await spend(env, 'photo', photoLimit(env));
-    if (left === null) throw new Problem(429, `Έφτασες τις ${photoLimit(env)} φωτογραφίες για σήμερα. Γράψ’ το και συνεχίζεις αύριο.`);
-    // waitUntil: αν κλείσει η οθόνη στη μέση, η φωτογραφία που χρεώθηκε περνά κανονικά.
+    if (left === null) { await release(env, batch); throw new Problem(429, `Έφτασες τις ${photoLimit(env)} φωτογραφίες για σήμερα. Γράψ’ το και συνεχίζεις αύριο.`); }
     const job = (async () => {
-      const read = await askClaude(env, { image, mediaType: type }, today).catch(async (e) => { await refund(env, 'photo'); throw e; });
-      if (!read.items.length) return { batch, text: read.transcript, entries: [], unsure: {}, photosLeft: left };
-      const entries = await add(env, ctx, read.items, { batch, origin: 'photo', text: read.transcript, by: role });
-      const unsure: Record<string, string> = {};
-      for (const e of entries) { const hit = read.items.find((x) => x.unsure && x.title === e.title && x.date === e.date && x.time === e.time); if (hit) unsure[e.id] = hit.unsure; }
-      return { batch, text: read.transcript, entries, unsure, photosLeft: left };
+      try {
+        const read = await askClaude(env, { image, mediaType: type }, today);
+        // Γράφεται και όταν δεν βρέθηκε τίποτα, ώστε η ίδια φωτογραφία να μη χρεωθεί ξανά.
+        const entries = await add(env, ctx, read.items, { batch, origin: 'photo', text: read.transcript, by: role });
+        const unsure: Record<string, string> = {};
+        for (const e of entries) { const hit = read.items.find((x) => x.unsure && x.title === e.title && x.date === e.date && x.time === e.time); if (hit) unsure[e.id] = hit.unsure; }
+        return { batch, text: read.transcript, entries, unsure, photosLeft: left };
+      } catch (e) {
+        if (e instanceof Problem && !e.billed) await refund(env, 'photo');
+        throw e;
+      } finally { await release(env, batch); }
     })();
+    // Αν φύγει το κινητό, το Cloudflare αφήνει άλλα 30 δευτερόλεπτα περίπου. Συνήθως φτάνουν, αλλά δεν είναι εγγύηση.
     ctx.waitUntil(job.catch(() => {}));
     return reply(await job);
   }
@@ -112,7 +129,7 @@ async function api(request: Request, env: Env, ctx: ExecutionContext, role: Role
     const job = (async () => {
       const text = await transcribe(env, wav);
       const items = readMessage(text, today) as Fields[];
-      return { batch, text, entries: items.length ? await add(env, ctx, items.map((x) => fieldsSchema.parse(x)), { batch, origin: 'voice', text, by: role }) : [] };
+      return { batch, text, entries: await add(env, ctx, items.map((x) => fieldsSchema.parse(x)), { batch, origin: 'voice', text, by: role }) };
     })();
     ctx.waitUntil(job.catch(() => {}));
     return reply(await job);
@@ -123,7 +140,7 @@ async function api(request: Request, env: Env, ctx: ExecutionContext, role: Role
     const b = await body(request, z.object({ who: z.enum(['claude', 'openai', 'gemini']), text: z.string().trim().min(2, 'Γράψε κάτι πρώτα.').max(8000) }));
     if (!providers(env).includes(b.who as Provider)) throw new Problem(503, 'Δεν έχει συνδεθεί ακόμη.');
     if ((await spend(env, 'ask', ASK_LIMIT)) === null) throw new Problem(429, 'Αρκετές ερωτήσεις για σήμερα.');
-    const r = await ask(env, b.who as Provider, b.text, today).catch(async (e) => { await refund(env, 'ask'); throw e; });
+    const r = await ask(env, b.who as Provider, b.text, today).catch(async (e) => { if (e instanceof Problem && !e.billed) await refund(env, 'ask'); throw e; });
     return reply({ items: r.items });
   }
 
@@ -137,7 +154,7 @@ async function api(request: Request, env: Env, ctx: ExecutionContext, role: Role
     if (method === 'GET' && what === 'history') return reply({ history: await history(env, id) });
     if (method === 'PUT' && !what) {
       const b = await body(request, z.object({ version, fields: fieldsSchema }));
-      return reply({ entry: await shown(env, ctx, await changeEntry(env, id, b.version, { action: 'edit', patch: b.fields, by: role })) });
+      return reply({ entry: await shown(env, ctx, await changeEntry(env, id, b.version, { action: 'edit', patch: { ...b.fields, deleted: 0 }, by: role })) });
     }
     if (method === 'POST' && what === 'done') {
       const b = await body(request, z.object({ version, done: z.boolean() }));

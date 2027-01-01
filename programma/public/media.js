@@ -14,9 +14,9 @@ export async function toJpeg(file, max = 2576) {
     g.fillRect(0, 0, c.width, c.height);
     g.imageSmoothingQuality = 'high';
     g.drawImage(img, 0, 0, c.width, c.height);
-    for (const q of [0.88, 0.75, 0.6]) {
+    for (const q of [0.86, 0.76, 0.66, 0.5]) {
       const out = await new Promise((ok) => c.toBlob(ok, 'image/jpeg', q));
-      if (out && out.size < 4_800_000) return out;
+      if (out && out.size < (q > 0.5 ? 1_900_000 : 2_900_000)) return out; // μικρό αρχείο, γιατί το δωρεάν Cloudflare δίνει λίγο χρόνο επεξεργασίας
     }
     throw new Error('big');
   } finally { URL.revokeObjectURL(url); }
@@ -45,9 +45,10 @@ export async function record(onLevel, onLost) {
   } catch (e) { stream?.getTracks().forEach((t) => t.stop()); ctx.close(); throw e; }
   const node = new AudioWorkletNode(ctx, 'pcm', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit' });
   const chunks = [];
-  let peak = 0;
+  let peak = 0, count = 0, check = 0;
   node.port.onmessage = ({ data }) => {
     chunks.push(data);
+    count += data.length;
     let sum = 0;
     for (const x of data) sum += x * x;
     const level = Math.sqrt(sum / data.length);
@@ -55,10 +56,20 @@ export async function record(onLevel, onLost) {
     onLevel(level);
   };
   ctx.createMediaStreamSource(stream).connect(node).connect(ctx.destination);
-  const end = () => { node.port.onmessage = null; stream.getTracks().forEach((t) => { t.onended = null; t.stop(); }); ctx.close(); };
+  // Κλήση, Siri ή κλείδωμα σταματούν τον ήχο χωρίς να το λένε. Αν δεν ξαναρχίσει μέσα σε ένα δευτερόλεπτο, στέλνει ό,τι πρόλαβε.
+  const paused = () => {
+    clearTimeout(check);
+    if (ctx.state === 'running' && !stream.getTracks().some((t) => t.muted)) return;
+    ctx.resume().catch(() => {});
+    check = setTimeout(() => { if (ctx.state !== 'running' || stream.getTracks().some((t) => t.muted)) onLost(); }, 1000);
+  };
+  ctx.onstatechange = paused;
+  stream.getTracks().forEach((t) => { t.onmute = paused; t.onunmute = paused; });
+  const end = () => { clearTimeout(check); ctx.onstatechange = null; node.port.onmessage = null; stream.getTracks().forEach((t) => { t.onended = t.onmute = t.onunmute = null; t.stop(); }); ctx.close(); };
   stream.getTracks().forEach((t) => { t.onended = onLost; });
   return {
     cancel: end,
+    seconds: () => count / ctx.sampleRate,
     async stop() {
       const rate = ctx.sampleRate;
       end();

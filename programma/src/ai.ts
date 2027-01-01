@@ -51,7 +51,7 @@ type Input = { text: string } | { image: ArrayBuffer; mediaType: 'image/jpeg' | 
 
 export async function askClaude(env: Env, input: Input, today: string): Promise<Read> {
   if (!env.ANTHROPIC_API_KEY) throw new Problem(503, 'Το Claude δεν έχει συνδεθεί ακόμη.');
-  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, baseURL: env.ANTHROPIC_BASE_URL || undefined, maxRetries: 1, timeout: 120_000 });
+  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, baseURL: env.ANTHROPIC_BASE_URL || undefined, maxRetries: 0, timeout: 120_000 }); // καμία αυτόματη επανάληψη: μια δεύτερη προσπάθεια μετά από αναμονή θα χρεωνόταν ξανά
   const content: Anthropic.Beta.BetaContentBlockParam[] = 'image' in input
     ? [{ type: 'image', source: { type: 'base64', media_type: input.mediaType, data: Buffer.from(input.image).toString('base64') } }, { type: 'text', text: `${when(today)} Διάβασε το πρόγραμμα στη φωτογραφία.` }]
     : [{ type: 'text', text: `${when(today)} Βάλε σε λίστα αυτό το μήνυμα:\n\n<μήνυμα>\n${input.text}\n</μήνυμα>` }];
@@ -62,7 +62,8 @@ export async function askClaude(env: Env, input: Input, today: string): Promise<
       output_config: { effort: 'medium', format: betaZodOutputFormat(Reading) },
       messages: [{ role: 'user', content }],
     });
-    if (r.stop_reason !== 'end_turn' || !r.parsed_output) throw new Problem(502, 'Δεν μπόρεσα να το διαβάσω. Δοκίμασε ξανά ή γράψ’ το.');
+    if (r.stop_reason === 'max_tokens') throw new Problem(502, 'Το χαρτί έχει πάρα πολλά. Βγάλε το σε δύο φωτογραφίες.').paid();
+    if (r.stop_reason !== 'end_turn' || !r.parsed_output) throw new Problem(502, 'Δεν μπόρεσα να το διαβάσω. Δοκίμασε ξανά ή γράψ’ το.').paid();
     return clean(r.parsed_output, today, r.model);
   } catch (e) {
     if (e instanceof Problem) throw e;
@@ -70,8 +71,11 @@ export async function askClaude(env: Env, input: Input, today: string): Promise<
     if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError) throw new Problem(502, 'Το κλειδί του Claude δεν δουλεύει. Έλεγξέ το στο Cloudflare.');
     if (e instanceof Anthropic.BadRequestError && /credit balance/i.test(e.message)) throw new Problem(502, 'Τελείωσαν τα credits του Claude για αυτόν τον μήνα.');
     if (e instanceof Anthropic.RateLimitError || e instanceof Anthropic.InternalServerError) throw new Problem(503, 'Το Claude έχει πολλή κίνηση. Δοκίμασε ξανά σε ένα λεπτό.');
+    if (e instanceof Anthropic.APIConnectionTimeoutError) throw new Problem(504, 'Το Claude άργησε να απαντήσει. Δοκίμασε ξανά.').paid();
     if (e instanceof Anthropic.APIConnectionError) throw new Problem(504, 'Το Claude άργησε να απαντήσει. Δοκίμασε ξανά.');
-    throw new Problem(502, 'Δεν μπόρεσα να το διαβάσω. Δοκίμασε ξανά ή γράψ’ το.');
+    // Λάθος της Anthropic χωρίς HTTP κωδικό: ήρθε απάντηση που δεν διαβάζεται, άρα χρεώθηκε.
+    const p = new Problem(502, 'Δεν μπόρεσα να το διαβάσω. Δοκίμασε ξανά ή γράψ’ το.');
+    throw e instanceof Anthropic.APIError ? p : p.paid();
   }
 }
 
@@ -95,7 +99,7 @@ async function askOther(env: Env, who: 'openai' | 'gemini', text: string, today:
   const j = await r.json<any>();
   const answer = who === 'openai' ? j?.choices?.[0]?.message?.content : j?.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? '').join('');
   const parsed = Reading.safeParse((() => { try { return JSON.parse(answer); } catch { return null; } })());
-  if (!parsed.success) throw new Problem(502, `Το ${name} δεν έδωσε καθαρή απάντηση. Δοκίμασε ξανά.`);
+  if (!parsed.success) throw new Problem(502, `Το ${name} δεν έδωσε καθαρή απάντηση. Δοκίμασε ξανά.`).paid();
   return clean(parsed.data, today, model);
 }
 
@@ -110,13 +114,19 @@ export const ask = (env: Env, who: Provider, text: string, today: string) => (wh
 /** Το Whisper, όταν ακούει σιωπή, «γράφει» φράσεις από υπότιτλους. Τις πετάμε. */
 export const dropGhosts = (s: string) => s.replace(/υπ[οό]τιτλοι[^.!\n]*[.!]?|authorwave|ευχαριστ(?:ώ|ούμε) (?:πολύ )?(?:για|που) (?:την παρακολούθηση|παρακολουθ[^\s.!]*)[.!]?/gi, '').replace(/\s+/g, ' ').trim();
 
+/** Λέξεις που ακούγονται συχνά, για να τις γράφει σωστά. Καμία μέρα ή ώρα: αν το Whisper τις επαναλάβει σε θόρυβο, δεν γίνονται ραντεβού. */
+const HINT = 'Οδοντίατρος, καρδιολόγος, κομμωτήριο, φαρμακείο, λαϊκή, φυσιοθεραπεία, ΚΕΠ, ΕΦΚΑ, Σύνταγμα, Παγκράτι.';
+const bare = (s: string) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\d]+/gu, ' ').trim();
+const echo = (s: string) => bare(s).split(' ').length > 2 && bare(HINT + ' ' + HINT + ' ' + HINT).includes(bare(s));
+
 export async function transcribe(env: Env, wav: ArrayBuffer): Promise<string> {
   try {
     const r = await env.AI.run('@cf/openai/whisper-large-v3-turbo', {
       audio: Buffer.from(wav).toString('base64'), task: 'transcribe', language: 'el', vad_filter: true, condition_on_previous_text: false,
-      initial_prompt: 'Αύριο στις 12 έχω ραντεβού με τον κύριο Νίκο στο Σύνταγμα. Τηλέφωνο 210 000 0000.',
+      initial_prompt: HINT,
     });
-    return dropGhosts(r.text ?? '');
+    const text = dropGhosts(r.text ?? '');
+    return echo(text) ? '' : text;
   } catch (e) {
     console.error('whisper', String(e).slice(0, 200));
     if (/neurons|daily|allocation|429/i.test(String(e))) throw new Problem(503, 'Η φωνή έφτασε το δωρεάν όριο για σήμερα. Γράψ’ το και συνεχίζουμε αύριο.');

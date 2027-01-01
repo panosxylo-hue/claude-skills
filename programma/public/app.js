@@ -2,6 +2,7 @@ import { Component, html, render } from './vendor/preact-htm.js';
 import { DAYS, MONTHS, addDays, defaultReminder, isDate, readMessage, weekday } from './parser.js';
 import { ApiError, api, newId } from './api.js';
 import { record, toJpeg } from './media.js';
+import { unsent } from './unsent.js';
 
 const clock = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Athens', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const now = () => clock.format(new Date()).replace(' ', 'T');
@@ -33,18 +34,23 @@ const details = (x) => [x.place, x.phone, x.notes].filter(Boolean).join(', ');
 const tel = (p) => 'tel:' + p.replace(/[^\d+]/g, '');
 const maps = (p) => 'https://maps.apple.com/?q=' + encodeURIComponent(p);
 const order = (a, b) => a.date.localeCompare(b.date) || (a.time || '99').localeCompare(b.time || '99') || a.title.localeCompare(b.title, 'el');
-const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* ιδιωτική περιήγηση */ } } };
+const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* ιδιωτική περιήγηση */ } }, json: (k) => { try { return JSON.parse(store.get(k)); } catch { return null; } } };
 const FIELDS = ['type', 'title', 'date', 'time', 'place', 'phone', 'notes', 'reminder'];
 const fieldsOf = (x) => Object.fromEntries(FIELDS.map((k) => [k, x[k] ?? '']));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const MAX_VOICE = 90;
+const awake = () => navigator.wakeLock?.request('screen').catch(() => null);
 
 class App extends Component {
   state = {
     me: null, items: [], loaded: false, login: false, screen: 'home', view: 'day', day: today(), dir: 'l', flip: 0, wide: matchMedia('(min-width: 980px)').matches,
-    toast: null, text: store.get('draft') || '', keep: {}, ai: null, asking: '', saving: false, form: null, done: null, photo: null, voice: null, deleted: null, push: 'unknown',
+    toast: null, text: store.get('draft') || '', keep: store.json('keep') || {}, ai: null, asking: '', saving: false, form: null, done: null, photo: null, voice: null, old: null, push: 'unknown',
   };
   busy = new Set();
   moves = 0;
+  lastDay = today();
+  sent = store.json('sent');
+  visit = 0; // αλλάζει με κάθε οθόνη, ώστε μια απάντηση που άργησε να μην πειράξει την επόμενη
 
   componentDidMount() {
     matchMedia('(min-width: 980px)').addEventListener('change', (e) => this.setState({ wide: e.matches }));
@@ -59,31 +65,54 @@ class App extends Component {
   componentDidUpdate(_, old) {
     if (old.screen !== this.state.screen) { scrollTo(0, 0); document.querySelector('h1')?.focus({ preventScroll: true }); }
     if (old.text !== this.state.text) store.set('draft', this.state.text);
+    if (old.keep !== this.state.keep) store.set('keep', JSON.stringify(this.state.keep));
+    const { form } = this.state;
+    if (old.form !== form) store.set('form', form && !same(fieldsOf(form), form.was) ? JSON.stringify({ ...form, log: null, error: '', at: Date.now() }) : null);
+    if (old.screen !== this.state.screen || this.nextId !== this.nextWas) { this.nextWas = this.nextId; this.moved = performance.now(); }
   }
+  /** Το δεύτερο χτύπημα ενός διπλού πατήματος πέφτει σε κουμπί που μόλις άλλαξε κάτω από το δάχτυλο. Δεν το μετράμε. */
+  guard = (e) => {
+    if (e.detail && e.timeStamp - (this.moved ?? -1e4) < 450 && e.target.closest?.('.dock, .acts')) { e.preventDefault(); e.stopPropagation(); }
+  };
   async start() {
     try {
       const [me, list] = await Promise.all([api('GET', '/me'), api('GET', '/entries')]);
       this.setState({ me, items: list.entries, loaded: true, login: false });
       this.checkPush(me);
+      this.resume();
     } catch (e) { this.fail(e); }
+  }
+  /** Ό,τι έμεινε στη μέση πριν κλείσει η εφαρμογή ή λήξει η είσοδος. */
+  async resume() {
+    const fresh = (at) => Date.now() - at < 864e5, form = store.json('form');
+    if (form && fresh(form.at) && this.state.screen === 'home') { this.go('form', { form: { ...form, from: form.draft ? 'write' : 'home' } }); this.say('Συνέχισε από εκεί που έμεινες'); return; }
+    const x = await unsent.last();
+    if (!x || this.state.screen !== 'home') return;
+    if (!fresh(x.at) || (x.kind === 'photo' && !this.state.me.photo)) return unsent.drop(x.id);
+    this.retry(x.kind, x, x.kind === 'photo' ? 'Αυτή η φωτογραφία δεν πρόλαβε να περάσει. Πάτα «Ξανά».' : 'Η τελευταία ηχογράφηση δεν πρόλαβε να περάσει. Πάτα «Ξανά».');
+  }
+  retry(kind, v, error) {
+    this.leave();
+    if (kind === 'photo') this.go('photo', { photo: { id: v.id, blob: v.blob, url: URL.createObjectURL(v.blob), error } });
+    else this.go('voice', { voice: { phase: 'error', error, retry: { id: v.id, blob: v.blob } } });
   }
   async refresh() {
     if (!this.state.me) return this.start();
     const t = today();
-    if (this.lastDay && this.lastDay !== t && this.state.day === this.lastDay) this.setState({ day: t });
+    if (this.lastDay !== t && this.state.day === this.lastDay) this.setState({ day: t });
     this.lastDay = t;
     const moves = this.moves;
     try {
       const { entries } = await api('GET', '/entries');
-      if (moves === this.moves && !this.busy.size) this.setState({ items: entries });
+      if (moves === this.moves && !this.busy.size) this.setState({ items: entries, login: false });
     } catch (e) { if (e.login) this.setState({ login: true }); }
   }
 
   // Μηνύματα
-  say(msg, undo, error) {
+  say(msg, undo, error, label = 'Αναίρεση') {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.setState({ toast: null }), error ? 9000 : 7000);
-    this.setState({ toast: { msg, undo, error, key: Math.random() } });
+    this.setState({ toast: { msg, undo, error, label, key: Math.random() } });
   }
   fail(e) {
     if (e.login) this.setState({ login: true });
@@ -95,21 +124,23 @@ class App extends Component {
     this.setState((s) => {
       const ids = new Set(entries.map((e) => e.id));
       const swap = (l) => [...l.filter((x) => !ids.has(x.id)), ...entries.filter((e) => !e.deleted)].sort(order);
-      return { items: swap(s.items), done: s.done && { ...s.done, entries: s.done.entries.map((x) => entries.find((e) => e.id === x.id) ?? x).filter((x) => !x.deleted) } };
+      return { items: swap(s.items), old: s.old?.kind === 'older' && s.old.list ? { ...s.old, list: s.old.list.map((x) => entries.find((e) => e.id === x.id) ?? x).filter((x) => !x.deleted) } : s.old, done: s.done && { ...s.done, entries: s.done.entries.map((x) => entries.find((e) => e.id === x.id) ?? x).filter((x) => !x.deleted) } };
     });
   }
 
   // Πλοήγηση. Το «πίσω» του κινητού γυρνά στην αρχική αντί να κλείνει το site.
   go(screen, extra = {}) {
     if (!this.pushed) { history.pushState(null, ''); this.pushed = true; }
+    this.visit++;
     this.setState({ screen, toast: null, ...extra });
   }
   leave(extra = {}) {
+    this.visit++; this.asked = null;
     this.mic?.cancel(); this.mic = null; clearInterval(this.ticker);
     this.job = null;
     this.setState((s) => {
       if (s.photo?.url) URL.revokeObjectURL(s.photo.url);
-      return { screen: 'home', form: null, done: null, photo: null, voice: null, ...extra };
+      return { screen: 'home', form: null, done: null, photo: null, voice: null, old: null, saving: false, asking: '', ...extra };
     });
   }
   home = (extra) => {
@@ -126,7 +157,8 @@ class App extends Component {
   openDay(date) { if (this.state.screen !== 'home') this.home(); this.show('day', date); }
   step(n) {
     const d = addDays(this.state.day, n), t = today();
-    if (d >= addDays(t, -31) && d <= addDays(t, 370)) this.show('day', d);
+    if (d < addDays(t, -31)) this.openOld('older');
+    else if (d <= addDays(t, 370)) this.show('day', d);
   }
   down = (e) => { this.at = e.isPrimary && e.pointerType !== 'mouse' ? [e.clientX, e.clientY] : null; this.swiped = false; };
   up = (e) => {
@@ -147,7 +179,13 @@ class App extends Component {
       return entry;
     } catch (e) {
       this.put(e.entry ?? x);
-      this.fail(e);
+      const { form } = this.state;
+      if (e.entry && form?.id === x.id) {
+        // Κρατά ό,τι έγραψε και δείχνει τι άλλαξε αλλού. Το επόμενο «Αποθήκευσε» περνά, και η άλλη μορφή μένει στο ιστορικό.
+        const o = e.entry;
+        this.setState({ form: { ...form, version: o.version, error: `${o.deleted ? 'Στο μεταξύ διαγράφηκε' : `Στο μεταξύ άλλαξε από αλλού: «${o.title}», ${[when(o), details(o)].filter(Boolean).join(', ')}`}. Πάτα ξανά «Αποθήκευσε» για να κρατήσεις τα δικά σου.` } });
+        this.loadLog(o); scrollTo(0, 0);
+      } else this.fail(e);
       return null;
     } finally { this.busy.delete(x.id); }
   }
@@ -160,12 +198,15 @@ class App extends Component {
   back(entry, to, msg) { return this.change(entry, () => api('POST', `/entries/${entry.id}/restore`, { version: entry.version, to }), () => this.say(msg)); }
 
   openForm(x, draft) {
-    this.go('form', { form: { ...x, draft, from: this.state.screen, log: null, error: '' } });
-    if (!draft && x.version > 1) api('GET', `/entries/${x.id}/history`).then(({ history: log }) => this.setState((s) => (s.form?.id === x.id ? { form: { ...s.form, log } } : null))).catch(() => {});
+    this.go('form', { form: { ...x, was: fieldsOf(x), draft, from: this.state.screen, log: null, error: '' } });
+    if (!draft && x.version > 1) this.loadLog(x);
+  }
+  loadLog(x) {
+    api('GET', `/entries/${x.id}/history`).then(({ history: log }) => this.setState((s) => (s.form?.id === x.id ? { form: { ...s.form, log } } : null))).catch(() => {});
   }
   closeForm = () => {
     const from = this.state.form?.from;
-    if (from === 'write' || from === 'done') this.setState({ screen: from, form: null }); else this.home();
+    if (from === 'write' || from === 'done' || from === 'old') { this.visit++; this.setState({ screen: from, form: null, saving: false }); } else this.home();
   };
   set = (k) => (e) => {
     const v = e.currentTarget.value;
@@ -180,33 +221,46 @@ class App extends Component {
     const f = this.state.form, v = fieldsOf(f);
     if (!v.title.trim()) return this.setState({ form: { ...f, error: 'Γράψε τι είναι, για να το αποθηκεύσω.' } }, () => document.getElementById('f-title')?.focus());
     if (!isDate(v.date)) return this.setState({ form: { ...f, error: 'Διάλεξε ημερομηνία, για να το αποθηκεύσω.' } }, () => document.getElementById('f-date')?.focus());
-    if (f.draft) return this.setState((s) => ({ screen: 'write', form: null, keep: { ...s.keep, [f.key]: { ...v, unsure: '' } } }));
+    if (f.draft) return this.toDraft(f, { ...v, unsure: '' });
     if (this.state.saving) return;
+    const here = this.visit;
     this.setState({ saving: true });
     const x = this.state.items.find((i) => i.id === f.id) ?? f;
     // Στέλνει την έκδοση που άνοιξε στη φόρμα: αν άλλαξε αλλού στο μεταξύ, το λέει αντί να γράψει από πάνω.
     const saved = await this.change(x, () => api('PUT', `/entries/${f.id}`, { version: f.version, fields: v }));
+    if (here !== this.visit) { if (saved) this.say('Αποθηκεύτηκε: ' + saved.title); return; }
     this.setState({ saving: false });
     if (!saved) return;
     this.closeForm();
     if (saved.version !== f.version) this.say('Άλλαξε. Κράτησα και το προηγούμενο.', () => this.back(saved, f.version, 'Γύρισε όπως ήταν'));
   };
+  toDraft(f, v) { this.visit++; this.setState((s) => ({ screen: 'write', form: null, keep: { ...s.keep, [f.key]: v } })); }
   remove = async () => {
     const f = this.state.form;
-    if (f.draft) return this.setState((s) => ({ screen: 'write', form: null, keep: { ...s.keep, [f.key]: { gone: true } } }));
-    const gone = await this.change(f, () => api('DELETE', `/entries/${f.id}?version=${f.version}`));
+    if (f.draft) return this.toDraft(f, { gone: true });
+    const here = this.visit, x = this.state.items.find((i) => i.id === f.id) ?? { ...f, ...f.was };
+    const gone = await this.change(x, () => api('DELETE', `/entries/${f.id}?version=${f.version}`));
     if (!gone) return;
-    this.closeForm();
-    this.say('Διαγράφηκε: ' + f.title, () => this.back(gone, f.version, 'Επανήλθε: ' + f.title));
+    if (here === this.visit) this.closeForm();
+    this.say('Διαγράφηκε: ' + gone.title, () => this.back(gone, gone.version - 1, 'Επανήλθε: ' + gone.title));
   };
-  openDeleted = async () => {
-    this.go('deleted', { deleted: null });
-    try { const { entries } = await api('GET', '/deleted'); this.setState({ deleted: entries }); } catch (e) { this.home(); this.fail(e); }
+  // kind: deleted | older
+  openOld = async (kind) => {
+    this.go('old', { old: { kind, list: null, next: '' } });
+    this.moreOld(kind, '');
+  };
+  moreOld = async (kind, next) => {
+    const here = this.visit;
+    this.setState((s) => ({ old: { ...s.old, wait: true } }));
+    try {
+      const r = await api('GET', `/${kind}?after=${encodeURIComponent(next)}`);
+      if (here === this.visit) this.setState((s) => ({ old: { ...s.old, wait: false, next: r.next, list: [...(s.old.list ?? []), ...r.entries] } }));
+    } catch (e) { if (here === this.visit) { if (next) this.setState((s) => ({ old: { ...s.old, wait: false } })); else this.home(); } this.fail(e); }
   };
   async undelete(x) {
     const e = await this.change(x, () => api('POST', `/entries/${x.id}/restore`, { version: x.version, to: x.version - 1 }));
     if (!e) return;
-    this.setState((s) => ({ deleted: s.deleted?.filter((d) => d.id !== x.id) }));
+    this.setState((s) => (s.old?.list ? { old: { ...s.old, list: s.old.list.filter((d) => d.id !== x.id) } } : null));
     this.say('Επανήλθε: ' + x.title);
   }
 
@@ -225,15 +279,17 @@ class App extends Component {
     this.setState({ saving: true });
     // Ίδιο id σε κάθε νέα προσπάθεια για το ίδιο περιεχόμενο, ώστε να μη μπει δύο φορές.
     const body = { origin: 'text', text: this.state.text, items: items.map(fieldsOf) }, print = JSON.stringify(body);
-    if (this.sent?.print !== print) this.sent = { print, id: newId() };
+    // Μένει στο κινητό, γιατί το iPhone μπορεί να κλείσει την εφαρμογή πριν έρθει η απάντηση.
+    if (this.sent?.print !== print) { this.sent = { print, id: newId() }; store.set('sent', JSON.stringify(this.sent)); }
+    const here = this.visit;
     try {
       const { batch, entries } = await api('POST', '/entries', { id: this.sent.id, ...body });
-      this.sent = null;
+      this.sent = null; store.set('sent', null);
       this.put(...entries);
-      this.home({ saving: false, text: '', keep: {}, ai: null });
-      if (entries[0]) this.show('day', entries[0].date);
+      this.setState((s) => (s.text === body.text ? { text: '', keep: {}, ai: null } : null));
+      if (here === this.visit) { this.home(); if (entries[0]) this.show('day', entries[0].date); }
       this.say(entries.length === 1 ? 'Αποθηκεύτηκε' : `Αποθηκεύτηκαν ${entries.length}`, () => this.undoBatch(batch));
-    } catch (e) { this.setState({ saving: false }); this.fail(e); }
+    } catch (e) { if (here === this.visit) this.setState({ saving: false }); this.fail(e); }
   };
   async undoBatch(batch) {
     try {
@@ -247,9 +303,11 @@ class App extends Component {
   async ask(who) {
     if (this.state.asking) return;
     const { screen, done, text } = this.state, src = screen === 'done' ? done.text : text;
+    const mine = (this.asked = {});
     this.setState({ asking: who, toast: null });
     try {
       const { items } = await api('POST', '/ask', { who, text: src });
+      if (this.asked !== mine) return; // έφυγε από την οθόνη στο μεταξύ: μένει ό,τι είχε
       if (!items.length) this.say(`Το ${AI[who]} δεν βρήκε κάτι για το πρόγραμμα.`, null, true);
       else if (screen === 'write') this.setState((s) => (s.text === src ? { ai: items.map((x, i) => ({ ...x, src: `ai${i}` })), keep: {} } : null));
       else {
@@ -260,12 +318,13 @@ class App extends Component {
         this.put(...next.entries);
         this.setState((s) => (s.done ? { done: { ...s.done, batch: next.batch, entries: next.entries, unsure: {}, by: who } } : null));
       }
-    } catch (e) { this.fail(e); this.refresh(); }
-    this.setState({ asking: '' });
+    } catch (e) { if (this.asked === mine) { this.fail(e); this.refresh(); } }
+    if (this.asked === mine) this.setState({ asking: '' });
   }
 
   // Κάμερα και φωνή: περνάνε κατευθείαν
   finish(origin, r) {
+    this.visit++;
     this.put(...r.entries);
     this.setState((s) => {
       if (s.photo?.url) URL.revokeObjectURL(s.photo.url);
@@ -276,30 +335,43 @@ class App extends Component {
     const file = e.currentTarget.files?.[0];
     e.currentTarget.value = '';
     if (!file) return;
+    const job = (this.job = {});
+    this.setState({ photo: { reading: true } });
     let blob;
-    try { blob = await toJpeg(file); } catch { return this.setState({ photo: { error: 'Αυτό το αρχείο δεν ανοίγει σαν φωτογραφία. Διάλεξε άλλη.' } }); }
-    this.sendPhoto({ id: newId(), blob, url: URL.createObjectURL(blob) });
+    try { blob = await toJpeg(file); } catch { if (this.job === job) this.setState({ photo: { error: 'Αυτό το αρχείο δεν ανοίγει σαν φωτογραφία. Διάλεξε άλλη.' } }); return; }
+    if (this.job === job) this.sendPhoto({ id: newId(), blob, url: URL.createObjectURL(blob) });
   };
   async sendPhoto(p) {
     const job = (this.job = {});
     this.setState({ photo: { ...p, reading: true, error: '' } });
+    const lock = awake(); // όσο διαβάζει, η οθόνη μένει ανοιχτή
+    await unsent.keep('photo', p);
     try {
       const r = await api('POST', `/photo?id=${p.id}`, p.blob);
-      if (this.job === job) this.finish('photo', r); else { this.put(...r.entries); this.say('Η φωτογραφία πέρασε στο πρόγραμμα'); }
+      unsent.drop(p.id);
+      if (this.job === job) this.finish('photo', r); else this.late('photo', r, 'Η φωτογραφία πέρασε στο πρόγραμμα');
     } catch (e) {
-      if (this.job === job) this.setState({ photo: { ...p, reading: false, error: e.message }, login: !!e.login }); else this.fail(e);
-    }
+      if (this.job === job) this.setState({ photo: { ...p, reading: false, error: e.message } }); else this.lateFail('photo', p, e);
+      if (e.login) this.setState({ login: true });
+    } finally { (await lock)?.release().catch(() => {}); }
   }
+  /** Ήρθε απάντηση αφού άλλαξε οθόνη. Λέει τι έγινε στ’ αλήθεια και δεν διακόπτει. */
+  late(origin, r, msg) {
+    this.put(...r.entries);
+    if (r.photosLeft !== undefined) this.setState((s) => ({ me: { ...s.me, photosLeft: r.photosLeft } }));
+    if (r.entries.length) this.say(msg, () => { this.leave(); this.go('done', { done: { origin, unsure: {}, ...r } }); }, false, 'Δες');
+    else this.say(origin === 'photo' ? 'Δεν βρήκα πρόγραμμα στη φωτογραφία' : 'Δεν κατάλαβα κάτι για το πρόγραμμα από αυτό που είπες', () => { this.leave(); this.go('done', { done: { origin, unsure: {}, ...r } }); }, true, 'Δες');
+  }
+  lateFail(kind, v, e) { this.say(e.message, () => this.retry(kind, v, e.message), true, 'Ξανά'); }
   openVoice = () => {
     const job = (this.job = {});
     this.go('voice', { voice: { phase: 'wait', sec: 0 } });
-    record((level) => this.meter(level), () => this.stopVoice()).then((mic) => {
+    record((level) => this.meter(level), () => this.stopVoice(true)).then((mic) => {
       if (this.job !== job) return mic.cancel();
       this.mic = mic;
-      const from = Date.now();
       this.setState({ voice: { phase: 'on', sec: 0 } });
       this.ticker = setInterval(() => {
-        const sec = Math.floor((Date.now() - from) / 1000);
+        const sec = Math.floor(mic.seconds()); // μετρά ό,τι έχει γραφτεί, όχι το ρολόι
         if (sec >= MAX_VOICE) this.stopVoice(); else this.setState((s) => (s.voice?.phase === 'on' ? { voice: { ...s.voice, sec } } : null));
       }, 500);
     }).catch((e) => {
@@ -313,7 +385,7 @@ class App extends Component {
     const shape = [0.55, 0.8, 1, 0.75, 0.5];
     on.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(0.12, v * shape[i] * (0.85 + 0.3 * Math.random()))})`; });
   }
-  stopVoice = async () => {
+  stopVoice = async (cut) => {
     const mic = this.mic, job = this.job;
     if (!mic) return;
     this.mic = null; clearInterval(this.ticker);
@@ -322,16 +394,19 @@ class App extends Component {
     try { blob = await mic.stop(); } catch (e) { console.error(e); }
     if (this.job !== job) return;
     if (!blob) return this.setState({ voice: { phase: 'error', error: 'Δεν άκουσα κάτι. Πάτα «Ξανά» και μίλα κοντά στο κινητό.' } });
-    this.sendVoice({ id: newId(), blob });
+    this.sendVoice({ id: newId(), blob, cut: cut === true });
   };
   async sendVoice(v) {
     const job = (this.job = {});
     this.setState({ voice: { phase: 'send' } });
+    await unsent.keep('voice', v);
     try {
       const r = await api('POST', `/voice?id=${v.id}`, v.blob);
-      if (this.job === job) this.finish('voice', r); else { this.put(...r.entries); this.say('Αυτό που είπες πέρασε στο πρόγραμμα'); }
+      unsent.drop(v.id);
+      if (this.job === job) this.finish('voice', { ...r, cut: v.cut }); else this.late('voice', r, 'Αυτό που είπες πέρασε στο πρόγραμμα');
     } catch (e) {
-      if (this.job === job) this.setState({ voice: { phase: 'error', error: e.message, retry: v }, login: !!e.login }); else this.fail(e);
+      if (this.job === job) this.setState({ voice: { phase: 'error', error: e.message, retry: v } }); else this.lateFail('voice', v, e);
+      if (e.login) this.setState({ login: true });
     }
   }
   accept = () => {
@@ -340,7 +415,13 @@ class App extends Component {
     if (d) this.show('day', d);
   };
   undoDone = async () => { if (await this.undoBatch(this.state.done.batch)) this.home(); };
-  toWrite = (text) => this.setState({ screen: 'write', done: null, photo: null, voice: null, text, keep: {}, ai: null });
+  toWrite = (text = '') => {
+    this.visit++; this.job = null;
+    const v = this.state.voice?.retry ?? (this.state.photo?.blob ? this.state.photo : null);
+    if (v) unsent.drop(v.id);
+    // Αν υπάρχει ήδη μισό μήνυμα, το καινούριο μπαίνει από κάτω.
+    this.setState((s) => ({ screen: 'write', done: null, photo: null, voice: null, text: !text || s.text.includes(text) ? s.text : [s.text.trim(), text].filter(Boolean).join('\n'), ai: null }));
+  };
 
   // Υπενθυμίσεις σε αυτή τη συσκευή
   async checkPush(me) {
@@ -393,9 +474,10 @@ class App extends Component {
   dayView() {
     const { day, items } = this.state, t = today(), list = items.filter((x) => x.date === day), hm = now().slice(11);
     const next = day < t ? null : list.find((x) => x.time && !x.done && (day > t || x.time >= hm));
+    this.nextId = next?.id;
     const rest = list.filter((x) => x !== next), tom = items.filter((x) => x.date === addDays(t, 1));
     return html`
-      ${next && html`<section class="smoke next" aria-label=${day === t ? 'Το επόμενο' : 'Το πρώτο'}>
+      ${next && html`<section key=${next.id} class="smoke next" aria-label=${day === t ? 'Το επόμενο' : 'Το πρώτο'}>
         <button type="button" class="open" onClick=${() => this.openForm(next)}>
           <span class="big"><span class="clock">${next.time}</span><span class="tag">${day === t ? 'το επόμενο' : 'το πρώτο'}</span></span>
           <span class="name">${next.title}</span>
@@ -429,7 +511,8 @@ class App extends Component {
     })}</ul>
     ${later.length > 0 && html`<h2 class="sect">Αργότερα</h2><ul class="smoke week">${later.map((x) => html`<li key=${x.id}><button type="button" onClick=${() => this.openForm(x)}><span class="wl"><span><strong>${x.title}</strong></span><span class="soft">${when(x)}</span></span></button></li>`)}</ul>`}
     <div class="quiet">
-      <button type="button" onClick=${this.openDeleted}>Διαγραμμένα</button>
+      <button type="button" onClick=${() => this.openOld('older')}>Παλιότερα</button>
+      <button type="button" onClick=${() => this.openOld('deleted')}>Διαγραμμένα</button>
       ${push === 'on' && html`<button type="button" onClick=${this.pushOff}>Σταμάτα τις υπενθυμίσεις εδώ</button>`}
       ${push === 'off' && html`<button type="button" onClick=${this.pushOn}>Άνοιξε τις υπενθυμίσεις εδώ</button>`}
       ${push === 'denied' && html`<p>Οι ειδοποιήσεις είναι κλειστές για το πρόγραμμα. Άνοιξέ τις από τις Ρυθμίσεις της συσκευής.</p>`}
@@ -455,14 +538,14 @@ class App extends Component {
     const { me, asking } = this.state;
     return me.ask.length > 0 && html`<section class="asks"><h2>Δεν το κατάλαβε σωστά; Ρώτα:</h2><div>${me.ask.map((w) => html`<button type="button" key=${w} class="clear press" disabled=${!!asking} aria-busy=${asking === w} onClick=${() => this.ask(w)}>${asking === w ? 'Διαβάζει…' : AI[w]}</button>`)}</div></section>`;
   }
-  card(x, open, extra) {
-    return html`<li key=${x.key ?? x.id}><button type="button" aria-label=${`Διόρθωσε: ${x.title}, ${when(x)}`} onClick=${open}><span class="body"><span class="title">${x.title}</span><span class="soft">${when(x)}</span>${details(x) && html`<span class="soft">${details(x)}</span>`}${x.unsure && html`<span class="warn">Έλεγξε: ${x.unsure}</span>`}${extra && html`<span class="dest">${extra}</span>`}</span><span class="fix">Διόρθωσε</span></button></li>`;
+  card(x, open, extra, off) {
+    return html`<li key=${x.key ?? x.id}><button type="button" disabled=${!!off} aria-label=${`Διόρθωσε: ${x.title}, ${when(x)}`} onClick=${open}><span class="body"><span class="title">${x.title}</span><span class="soft">${when(x)}</span>${details(x) && html`<span class="soft">${details(x)}</span>`}${x.unsure && html`<span class="warn">Έλεγξε: ${x.unsure}</span>`}${extra && html`<span class="dest">${extra}</span>`}</span><span class="fix">Διόρθωσε</span></button></li>`;
   }
   writeScreen() {
     const d = this.drafts(), { text, saving, ai } = this.state;
     return html`<main class="rise">${this.head('Γράψε το πρόγραμμα', () => this.home())}
-      <label class="smoke field msg"><span>Γράψε ή κάνε επικόλληση ένα μήνυμα</span><textarea rows="5" maxlength="8000" value=${text} onInput=${this.type} placeholder="Αύριο στις 10 οδοντίατρος…"></textarea></label>
-      ${d.length > 0 && html`<h2 class="sect">${ai ? 'Η νέα ανάγνωση' : 'Έτσι το κατάλαβα'}</h2><ul class="smoke cards">${d.map((x) => this.card(x, () => this.openForm(x, true)))}</ul>`}
+      <label class="smoke field msg"><span>Γράψε ή κάνε επικόλληση ένα μήνυμα</span><textarea readonly=${saving} rows="5" maxlength="8000" value=${text} onInput=${this.type} placeholder="Αύριο στις 10 οδοντίατρος…"></textarea></label>
+      ${d.length > 0 && html`<h2 class="sect">${ai ? 'Η νέα ανάγνωση' : 'Έτσι το κατάλαβα'}</h2><ul class="smoke cards">${d.map((x) => this.card(x, () => this.openForm(x, true), '', saving))}</ul>`}
       ${text.trim().length > 1 && this.askRow()}
     </main><div class="dock"><button type="button" class="pink cta" disabled=${!d.length || saving} onClick=${this.saveAll}>${saving ? 'Αποθηκεύω…' : !d.length ? 'Γράψε κάτι πρώτα' : d.length === 1 ? 'Αποθήκευσέ το' : `Αποθήκευσε και τα ${d.length}`}</button></div>`;
   }
@@ -474,10 +557,10 @@ class App extends Component {
         <svg class="corners" aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none"><path vector-effect="non-scaling-stroke" d="M4 12V4h12M84 4h12v8M96 88v8H84M16 96H4v-8" /></svg>
         ${p.reading && html`<div class="scan" aria-hidden="true"></div>`}
       </div>
-      <div role="status" class="note">${p.reading ? 'Παίρνει μέχρι ένα λεπτό. Αν φύγεις, θα περάσει μόνο του.' : !p.error && left <= 3 ? (left ? `Σου μένουν ${left} για σήμερα.` : 'Έφτασες το όριο για σήμερα. Μπορείς να το γράψεις.') : ''}</div>
+      <div role="status" class="note">${p.reading ? 'Παίρνει μέχρι ένα λεπτό. Κράτα το κινητό ανοιχτό.' : !p.error && left <= 3 ? (left ? `Σου μένουν ${left} για σήμερα.` : 'Έφτασες το όριο για σήμερα. Μπορείς να το γράψεις.') : ''}</div>
       ${p.error && html`<p role="alert" class="problem">${p.error}</p>`}
     </main>
-    <div class="dock">${p.error && p.blob ? html`<button type="button" class="clear press cta" onClick=${() => this.setState({ photo: {} })}>Άλλη φωτογραφία</button><button type="button" class="pink cta" onClick=${() => this.sendPhoto(p)}>Ξανά</button>`
+    <div class="dock">${p.error && p.blob ? html`<button type="button" class="clear press cta" onClick=${() => { unsent.drop(p.id); this.setState({ photo: {} }); }}>Άλλη φωτογραφία</button><button type="button" class="pink cta" onClick=${() => this.sendPhoto(p)}>Ξανά</button>`
       : !p.reading && html`<label class="clear press cta small">Από τις φωτογραφίες<input type="file" accept="image/*" onChange=${this.pick} /></label><label class="pink cta wide">Φωτογράφισε<input type="file" accept="image/*" capture="environment" onChange=${this.pick} /></label>`}</div>`;
   }
   voiceScreen() {
@@ -488,20 +571,21 @@ class App extends Component {
       ${v.phase === 'on' && html`<p class="count">${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}${sec >= MAX_VOICE - 15 ? `, μένουν ${MAX_VOICE - sec} δευτερόλεπτα` : ''}</p>`}
       ${v.phase === 'error' ? html`<p role="alert" class="problem">${v.error}</p>` : html`<p class="smoke say">Πες μέρα, ώρα, με ποιον και πού. Για παράδειγμα: «Αύριο στις 12 έχω ραντεβού με τον κύριο Νίκο στο Σύνταγμα».</p>`}
     </main>
-    <div class="dock">${v.phase === 'error' ? html`<button type="button" class="clear press cta" onClick=${() => this.toWrite(this.state.text)}>Γράψ’ το</button><button type="button" class="pink cta" onClick=${() => (v.retry ? this.sendVoice(v.retry) : this.openVoice())}>Ξανά</button>`
-      : html`<button type="button" class="pink cta" disabled=${v.phase !== 'on'} onClick=${this.stopVoice}>${v.phase === 'send' ? 'Μια στιγμή…' : 'Τέλος, πέρασέ το'}</button>`}</div>`;
+    <div class="dock">${v.phase === 'error' ? html`<button type="button" class="clear press cta" onClick=${() => this.toWrite()}>Γράψ’ το</button><button type="button" class="pink cta" onClick=${() => (v.retry ? this.sendVoice(v.retry) : this.openVoice())}>Ξανά</button>`
+      : html`<button type="button" class="pink cta" disabled=${v.phase !== 'on'} onClick=${() => this.stopVoice()}>${v.phase === 'send' ? 'Μια στιγμή…' : 'Τέλος, πέρασέ το'}</button>`}</div>`;
   }
   doneScreen() {
-    const { entries, unsure, text, origin } = this.state.done, n = entries.length;
+    const { entries, unsure, text, origin, cut } = this.state.done, n = entries.length;
     const dest = (x) => (x.calendar === 'ok' ? 'Μπήκε στο Calendar' : x.calendar === 'pending' ? 'Θα μπει στο Calendar σε λίγο' : x.time ? 'Μπήκε στο πρόγραμμα' : 'Μπήκε στις σημειώσεις της μέρας');
     if (!n) return html`<main class="rise">${this.head('Δεν βρήκα κάτι να περάσω', () => this.home())}
       <p class="smoke say">${text ? html`${origin === 'voice' ? 'Άκουσα' : 'Διάβασα'}: «${text}»` : origin === 'voice' ? 'Δεν ξεχώρισα λόγια στην ηχογράφηση.' : 'Δεν ξεχώρισα γράμματα στη φωτογραφία.'}</p></main>
       <div class="dock"><button type="button" class="clear press cta" onClick=${() => this.toWrite(text)}>Γράψ’ το</button><button type="button" class="pink cta" onClick=${() => (origin === 'voice' ? this.openVoice() : this.go('photo', { photo: {}, done: null }))}>Ξανά</button></div>`;
     return html`<main class="rise"><header class="bar ok"><${Tick} size="56" /><h1 tabindex="-1">${n === 1 ? 'Πέρασε στο πρόγραμμα' : `Πέρασαν ${n} στο πρόγραμμα`}</h1></header>
-      <ul class="smoke cards">${entries.map((x) => this.card({ ...x, unsure: x.version === 1 ? unsure[x.id] : '' }, () => this.openForm(x), dest(x)))}</ul>
+      ${cut && html`<p role="alert" class="problem">Η ηχογράφηση κόπηκε στη μέση. Πέρασε ό,τι άκουσα μέχρι εκεί.</p>`}
+      <ul class="smoke cards">${entries.map((x) => this.card({ ...x, unsure: x.version === 1 ? unsure[x.id] : '' }, () => this.openForm(x), dest(x), this.state.asking))}</ul>
       ${text && html`<details class="heard"><summary>${origin === 'voice' ? 'Αυτό άκουσα' : 'Αυτό διάβασα'}</summary><p>${text}</p></details>`}
       ${text && this.askRow()}
-    </main><div class="dock"><button type="button" class="clear press cta" onClick=${this.undoDone}>Αναίρεση</button><button type="button" class="pink cta" onClick=${this.accept}>Εντάξει</button></div>`;
+    </main><div class="dock"><button type="button" class="clear press cta" disabled=${!!this.state.asking} onClick=${this.undoDone}>Αναίρεση</button><button type="button" class="pink cta" onClick=${this.accept}>Εντάξει</button></div>`;
   }
   formScreen() {
     const f = this.state.form, past = (f.log ?? []).filter((h) => h.version < f.version);
@@ -522,17 +606,22 @@ class App extends Component {
       <button type="button" class="del" onClick=${this.remove}>${f.draft ? 'Μην το βάλεις' : 'Διαγραφή'}</button>
     </main><div class="dock"><button type="submit" class="pink cta" disabled=${this.state.saving}>${this.state.saving ? 'Αποθηκεύω…' : f.draft ? 'Εντάξει' : 'Αποθήκευσε'}</button></div></form>`;
   }
-  deletedScreen() {
-    const l = this.state.deleted;
-    return html`<main class="rise">${this.head('Διαγραμμένα', () => this.home())}
-      ${!l ? html`<p class="smoke empty" role="status">Τα φέρνω…</p>` : !l.length ? html`<p class="smoke empty">Δεν έχει διαγραφεί τίποτα.</p>` : html`<ul class="clear past">${l.map((x) => html`<li key=${x.id}><span><strong>${x.title}</strong><span class="soft">${when(x)}</span></span><button type="button" class="clear press" aria-label=${'Φέρε πίσω: ' + x.title} onClick=${() => this.undelete(x)}>Φέρ’ το πίσω</button></li>`)}</ul>`}</main>`;
+  oldScreen() {
+    const { kind, list, next, wait } = this.state.old ?? {}, gone = kind === 'deleted';
+    return html`<main class="rise">${this.head(gone ? 'Διαγραμμένα' : 'Παλιότερα', () => this.home())}
+      ${!list ? html`<p class="smoke empty" role="status">Τα φέρνω…</p>` : !list.length ? html`<p class="smoke empty">${gone ? 'Δεν έχει διαγραφεί τίποτα.' : 'Εδώ θα βρίσκεις ό,τι είναι παλιότερο από έναν μήνα.'}</p>`
+        : html`<ul class="clear past">${list.map((x) => html`<li key=${x.id}><span><strong>${x.title}</strong><span class="soft">${dateText(x.date)} ${x.date.slice(0, 4)}${x.time && `, ${x.time}`}</span></span>${gone
+          ? html`<button type="button" class="clear press" aria-label=${'Φέρε πίσω: ' + x.title} onClick=${() => this.undelete(x)}>Φέρ’ το πίσω</button>`
+          : html`<button type="button" class="clear press" aria-label=${'Δες: ' + x.title} onClick=${() => this.openForm(x)}>Δες</button>`}</li>`)}</ul>`}
+      ${next && html`<button type="button" class="clear press pillbtn" disabled=${wait} onClick=${() => this.moreOld(kind, next)}>${wait ? 'Τα φέρνω…' : 'Κι άλλα'}</button>`}</main>`;
   }
 
   render(_, s) {
-    if (s.login) return html`<main class="gate"><h1 tabindex="-1">Η είσοδος έληξε</h1><p>Μπες ξανά με τον κωδικό που θα έρθει στο email σου. Ό,τι έγραψες μένει αποθηκευμένο στο κινητό.</p><button type="button" class="pink cta" onClick=${() => location.reload()}>Μπες ξανά</button></main>`;
+    if (s.login && !s.loaded) return html`<main class="gate"><h1 tabindex="-1">Η είσοδος έληξε</h1><p>Μπες ξανά με τον κωδικό που θα έρθει στο email σου.</p><button type="button" class="pink cta" onClick=${() => location.reload()}>Μπες ξανά</button></main>`;
     if (!s.loaded) return html`<main class="gate">${s.toast ? html`<h1 tabindex="-1">Δεν άνοιξε το πρόγραμμα</h1><p role="alert">${s.toast.msg}</p><button type="button" class="pink cta" onClick=${() => this.start()}>Ξανά</button>` : html`<p role="status">Ανοίγω το πρόγραμμα…</p>`}</main>`;
-    return html`<div class=${'app ' + s.screen}>${this[s.screen + 'Screen']()}
-      ${s.toast && html`<div key=${s.toast.key} class=${s.toast.error ? 'toast bad' : 'toast'} role=${s.toast.error ? 'alert' : 'status'}>${!s.toast.error && html`<${Tick} size="34" />`}<span>${s.toast.msg}</span>${s.toast.undo && html`<button type="button" onClick=${() => { const { undo } = s.toast; this.setState({ toast: null }); undo(); }}>Αναίρεση</button>`}</div>`}</div>`;
+    return html`<div class=${'app ' + s.screen} onClickCapture=${this.guard}>${this[s.screen + 'Screen']()}
+      ${s.toast && html`<div key=${s.toast.key} class=${s.toast.error ? 'toast bad' : 'toast'} role=${s.toast.error ? 'alert' : 'status'}>${!s.toast.error && html`<${Tick} size="34" />`}<span>${s.toast.msg}</span>${s.toast.undo && html`<button type="button" onClick=${() => { const { undo } = s.toast; this.setState({ toast: null }); undo(); }}>${s.toast.label}</button>`}</div>`}
+      ${s.login && html`<div class="login" role="alert"><span>Η είσοδος έληξε. Ό,τι έγραψες ή είπες μένει σε αυτό το κινητό.</span><button type="button" class="pink pillbtn" onClick=${() => location.reload()}>Μπες ξανά</button></div>`}</div>`;
   }
 }
 

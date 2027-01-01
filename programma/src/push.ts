@@ -70,20 +70,29 @@ export function reminderText(r: Row, now: string): { title: string; body: string
 
 export async function sendDue(env: Env, at = new Date()): Promise<number> {
   const now = athens(at), since = athens(new Date(at.getTime() - 30 * 60_000));
-  const devices = (await env.DB.prepare('SELECT endpoint, p256dh, auth FROM devices LIMIT 8').all<Device>()).results;
-  if (!devices.length) return 0;
-  // Το σημαδεύει πρώτα και στέλνει μετά, ώστε να μη χτυπήσει ποτέ δύο φορές για το ίδιο.
-  const due = (await env.DB.prepare('UPDATE entries SET reminded_at = remind_at WHERE id IN (SELECT id FROM entries WHERE remind_at > ?1 AND remind_at <= ?2 AND reminded_at <> remind_at AND deleted = 0 AND done = 0 LIMIT 5) RETURNING *').bind(since, now).all<Row>()).results;
+  // Το remind_at <> '' χρειάζεται για να χρησιμοποιηθεί το ευρετήριο αντί να διαβαστεί όλος ο πίνακας.
+  const due = (await env.DB.prepare("SELECT * FROM entries WHERE remind_at > ?1 AND remind_at <= ?2 AND remind_at <> '' AND reminded_at <> remind_at AND deleted = 0 AND done = 0 ORDER BY remind_at LIMIT 5").bind(since, now).all<Row>()).results;
   if (!due.length) return 0;
+  const devices = (await env.DB.prepare('SELECT endpoint, p256dh, auth FROM devices ORDER BY at DESC LIMIT 6').all<Device>()).results;
+  if (!devices.length) return 0;
+  // Πρώτα το σημαδεύει για κάθε συσκευή και μετά στέλνει, ώστε να μη χτυπήσει δύο φορές στην ίδια.
+  const pairs = due.flatMap((r) => devices.map((d) => ({ id: r.id, at: r.remind_at, to: d.endpoint })));
+  const mine = (await env.DB.prepare("INSERT INTO pushes (entry_id, remind_at, endpoint) SELECT json_extract(value, '$.id'), json_extract(value, '$.at'), json_extract(value, '$.to') FROM json_each(?) WHERE true ON CONFLICT DO NOTHING RETURNING entry_id, endpoint").bind(JSON.stringify(pairs)).all<{ entry_id: string; endpoint: string }>()).results;
   const v = await vapid(env);
-  const gone = new Set<string>(), failed: string[] = [];
-  for (const r of due) {
-    const payload = JSON.stringify({ ...reminderText(r, now), id: r.id, date: r.date });
-    const codes = await Promise.all(devices.map((d) => send(env, v, d, payload).catch(() => 0)));
-    codes.forEach((c, i) => { if (c === 404 || c === 410) gone.add(devices[i]!.endpoint); else if (c < 200 || c > 299) console.error('push', c); });
-    if (!codes.some((c) => c >= 200 && c < 300)) failed.push(r.id);
-  }
-  if (gone.size) await env.DB.prepare('DELETE FROM devices WHERE endpoint IN (SELECT value FROM json_each(?))').bind(JSON.stringify([...gone])).run();
-  if (failed.length) await env.DB.prepare("UPDATE entries SET reminded_at = '' WHERE id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(failed)).run();
-  return due.length - failed.length;
+  const gone = new Set<string>(), again: { id: string; to: string }[] = [], rang = new Set<string>();
+  await Promise.all(mine.map(async (m) => {
+    const r = due.find((x) => x.id === m.entry_id)!, d = devices.find((x) => x.endpoint === m.endpoint)!;
+    const code = await send(env, v, d, JSON.stringify({ ...reminderText(r, now), id: r.id, date: r.date })).catch(() => 0);
+    if (code >= 200 && code < 300) { rang.add(r.id); return; }
+    if (code === 404 || code === 410) { gone.add(d.endpoint); return; }
+    console.error('push', code);
+    if (code === 0 || code === 429 || code >= 500) again.push({ id: r.id, to: d.endpoint }); // προσωρινό: ξανά το επόμενο λεπτό, μόνο σε αυτή τη συσκευή
+  }));
+  const finished = due.filter((r) => !again.some((x) => x.id === r.id)).map((r) => r.id);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM pushes WHERE remind_at < ?1 OR (entry_id, endpoint) IN (SELECT json_extract(value, '$.id'), json_extract(value, '$.to') FROM json_each(?2))").bind(athens(new Date(at.getTime() - 86_400_000)), JSON.stringify(again)),
+    env.DB.prepare('DELETE FROM devices WHERE endpoint IN (SELECT value FROM json_each(?))').bind(JSON.stringify([...gone])),
+    env.DB.prepare('UPDATE entries SET reminded_at = remind_at WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(finished)),
+  ]);
+  return rang.size;
 }
