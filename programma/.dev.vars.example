@@ -1,0 +1,6 @@
+# Αντιγραφή σε .dev.vars για δοκιμές στον υπολογιστή. Το αρχείο .dev.vars δεν ανεβαίνει ποτέ στο GitHub.
+OWNER_EMAIL=owner@example.com
+MEMBER_EMAILS=mama@example.com
+# Ποιος «μπαίνει» όταν το site τρέχει τοπικά
+DEV_EMAIL=owner@example.com
+# ANTHROPIC_API_KEY=
