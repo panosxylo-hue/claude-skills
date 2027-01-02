@@ -1,7 +1,6 @@
 export interface Env {
   DB: D1Database;
   AI: Ai;
-  ASSETS: Fetcher;
   /** π.χ. xxxx.cloudflareaccess.com */
   TEAM_DOMAIN?: string;
   /** Το Application Audience (AUD) από το Cloudflare Access */

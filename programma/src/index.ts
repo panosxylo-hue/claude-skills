@@ -6,6 +6,7 @@ import { calendarOn, pull, pushPending } from './calendar';
 import { todayInAthens } from './clock';
 import { batchRows, changeEntry, claim, createEntries, fieldsSchema, getEntry, hasIntake, history, intakeText, isId, listDeleted, listEntries, listOlder, refund, release, revisionData, spend, undoBatch, used, view } from './db';
 import { okEndpoint, publicKey, sendDue } from './push';
+import { serve } from './static';
 import { Problem, type Env, type Fields, type Origin, type Role, type Row } from './types';
 
 const SAFE: Record<string, string> = {
@@ -190,7 +191,7 @@ export default {
     try {
       const role = await whoIs(request, env);
       if (isApi) return await api(request, env, ctx, role);
-      const r = await env.ASSETS.fetch(request);
+      const r = serve(request);
       const headers = new Headers(r.headers);
       for (const [k, v] of Object.entries(SAFE)) headers.set(k, v);
       return new Response(r.body, { status: r.status, headers });

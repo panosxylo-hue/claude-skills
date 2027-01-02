@@ -1,5 +1,8 @@
 import { cloudflareTest, readD1Migrations } from '@cloudflare/vitest-plugin';
 import { defineConfig } from 'vitest/config';
+import { pack } from './scripts/pack.mjs';
+
+pack();
 
 export default defineConfig(async () => ({
   plugins: [cloudflareTest({

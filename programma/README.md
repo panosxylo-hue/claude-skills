@@ -19,7 +19,7 @@
 
 ### 1. Cloudflare
 1. **Storage & databases > D1:** νέα βάση με όνομα `programma`. Το Database ID της μπαίνει στο `wrangler.jsonc`. Δεν είναι μυστικό.
-2. `npm ci` και `npm run deploy` (φτιάχνει και τους πίνακες).
+2. `npm ci` και `npm run deploy` (φτιάχνει και τους πίνακες). Τα αρχεία του `public/` μπαίνουν μόνα τους μέσα στον Worker.
 3. **Zero Trust:** όνομα ομάδας, πακέτο Free. Στα **Login methods** πρόσθεσε **One-time PIN**.
 4. **Worker programma > Settings > Domains & Routes > workers.dev > Enable Cloudflare Access.** Στην πολιτική βάλε μόνο τα δύο email και διάρκεια εισόδου έναν μήνα. Κράτα το Audience (AUD).
 

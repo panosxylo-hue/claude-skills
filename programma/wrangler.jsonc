@@ -4,10 +4,10 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-15",
   "compatibility_flags": ["nodejs_compat"],
-  // Ο Worker βλέπει κάθε αίτημα πριν από τα αρχεία, ώστε τίποτα να μη βγαίνει χωρίς έλεγχο εισόδου.
-  "assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": true },
+  // Τα αρχεία του public/ μπαίνουν μέσα στον Worker, ώστε τίποτα να μη βγαίνει χωρίς έλεγχο εισόδου.
+  "build": { "command": "node scripts/pack.mjs", "watch_dir": "public" },
   "d1_databases": [
-    { "binding": "DB", "database_name": "programma", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+    { "binding": "DB", "database_name": "programma", "database_id": "2cc4dc0c-c191-4cac-aa15-c38caf065c2c", "migrations_dir": "migrations" }
   ],
   "ai": { "binding": "AI" },
   "triggers": { "crons": ["* * * * *"] },
