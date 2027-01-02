@@ -1,0 +1,29 @@
+{
+  "name": "programma",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "check": "node scripts/pack.mjs && tsc --noEmit",
+    "test": "vitest run",
+    "db:local": "wrangler d1 migrations apply programma --local",
+    "db:remote": "wrangler d1 migrations apply programma --remote",
+    "deploy": "npm run db:remote && wrangler deploy"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "jose": "^6.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.13.2",
+    "@cloudflare/workers-types": "^5.20261229.1",
+    "@fontsource-variable/commissioner": "^6.0.3",
+    "@types/node": "^26.6.12",
+    "htm": "^3.1.1",
+    "preact": "^11.3.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

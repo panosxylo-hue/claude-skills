@@ -1,0 +1,3 @@
+# Local ruflo runtime state (command logs, memory databases)
+.claude-flow/
+.swarm/
